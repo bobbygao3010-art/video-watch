@@ -1,0 +1,15 @@
+{
+  "id": "ep01",
+  "title": "Example Lesson Title",
+  "watch_mode": "native_multimodal_direct_watch",
+  "model": "flash",
+  "profile": "tutorial-ui",
+  "duration_sec": 300,
+  "resolution": "1280x720",
+  "fps": 4,
+  "chunks_watched": 1,
+  "storyboard_shots": 12,
+  "transcript_source": "native_multimodal",
+  "temp_media_destroyed": true,
+  "watched_at": "2026-01-01T00:00:00Z"
+}
