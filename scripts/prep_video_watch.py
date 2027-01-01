@@ -109,6 +109,27 @@ def is_safe_temp_target(path: Path) -> bool:
         return False
 
 
+def create_work_dir(args: argparse.Namespace, root: Path, source: Path) -> tuple[str, Path]:
+    """Reserve a fresh directory even when multiple inputs sanitize to the same ID."""
+    item_id = re.sub(r"[^A-Za-z0-9._-]+", "_", args.id or source.stem).strip("_") or "video"
+    if item_id in {".", ".."}:
+        item_id = "video"
+    try:
+        if args.work_dir is None:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            work_dir = Path(tempfile.mkdtemp(prefix=f"{item_id}-", dir=str(root)))
+        else:
+            requested = Path(args.work_dir).expanduser()
+            if not args.work_dir.strip() or requested.is_symlink() or not is_safe_temp_target(requested):
+                raise ValueError(f"choose a new subdirectory strictly inside {root}")
+            work_dir = requested.resolve()
+            work_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"REFUSED: cannot create a fresh work directory: {exc}", file=sys.stderr)
+        raise SystemExit(3) from exc
+    return item_id, work_dir
+
+
 def fmt_ts(sec: float) -> str:
     total = max(0, int(round(sec)))
     h, rem = divmod(total, 3600)
@@ -248,10 +269,6 @@ def cmd_prep(args: argparse.Namespace) -> int:
     max_mb = args.max_mb if args.max_mb is not None else prof["max_mb"]
     scene_threshold = args.scene_threshold if args.scene_threshold is not None else prof["scene_threshold"]
 
-    item_id = re.sub(r"[^A-Za-z0-9._-]+", "_", args.id or src_video.stem).strip("_") or "video"
-    work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else (default_root / item_id)
-    work_dir.mkdir(parents=True, exist_ok=True)
-
     vmeta = ffprobe_meta(src_video)
     dur = vmeta["duration_sec"]
     if dur <= 0:
@@ -262,6 +279,7 @@ def cmd_prep(args: argparse.Namespace) -> int:
     clip_end = min(dur, clip_start + float(args.clip_duration)) if args.clip_duration else dur
     span = max(0.1, clip_end - clip_start)
 
+    item_id, work_dir = create_work_dir(args, default_root, src_video)
     n_chunks = max(1, math.ceil(span / max_chunk_sec))
     chunk_dur = span / n_chunks
 
@@ -418,12 +436,6 @@ def cmd_frames(args: argparse.Namespace) -> int:
     frame_scale = args.scale or prof["frame_scale"]
     scene_threshold = args.scene_threshold if args.scene_threshold is not None else prof["scene_threshold"]
 
-    item_id = re.sub(r"[^A-Za-z0-9._-]+", "_", args.id or src_video.stem).strip("_") or "video"
-    work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else (default_root / item_id)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    raw_frames_dir = work_dir / "_raw_frames"
-    raw_frames_dir.mkdir(parents=True, exist_ok=True)
-
     vmeta = ffprobe_meta(src_video)
     dur = vmeta["duration_sec"]
     if dur <= 0:
@@ -450,68 +462,68 @@ def cmd_frames(args: argparse.Namespace) -> int:
         max_frames=args.max_frames,
     )
 
-    # Extract clean scaled keyframes at chosen timestamps
-    extracted: list[tuple[float, Path]] = []
-    for i, ts in enumerate(timestamps, 1):
-        fp = raw_frames_dir / f"f_{i:04d}.jpg"
-        cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-ss", f"{ts:.2f}", "-i", str(src_video),
-            "-frames:v", "1",
-            "-vf", f"scale={frame_scale}:flags=lanczos",
-            "-q:v", "3",
-            str(fp),
-        ]
-        subprocess.run(cmd, check=True)
-        if fp.exists() and fp.stat().st_size > 0:
-            extracted.append((ts, fp))
-
-    cols = max(1, int(args.cols))
-    rows = max(1, int(args.rows))
-    per_sheet = cols * rows
-    sheets: list[dict[str, Any]] = []
-
-    for s_idx in range(0, len(extracted), per_sheet):
-        group = extracted[s_idx : s_idx + per_sheet]
-        sheet_num = (s_idx // per_sheet) + 1
-        sheet_path = work_dir / f"{item_id}_sheet{sheet_num:02d}.jpg"
-        # Rename/copy contiguous sequence for ffmpeg tile filter
-        batch_dir = raw_frames_dir / f"b_{sheet_num:02d}"
-        batch_dir.mkdir(exist_ok=True)
-        tiles_meta: list[dict[str, Any]] = []
-        for k, (ts, fp) in enumerate(group, 1):
-            shutil.copy2(fp, batch_dir / f"t_{k:02d}.jpg")
-            r_pos, c_pos = divmod(k - 1, cols)
-            tiles_meta.append({
-                "index": k,
-                "row": r_pos + 1,
-                "col": c_pos + 1,
-                "sec": ts,
-                "ts": fmt_ts(ts),
-            })
-
-        actual_rows = math.ceil(len(group) / cols)
-        subprocess.run(
-            [
+    item_id, work_dir = create_work_dir(args, default_root, src_video)
+    with tempfile.TemporaryDirectory(prefix="_raw_frames-", dir=str(work_dir)) as scratch:
+        raw_frames_dir = Path(scratch)
+        # Extract clean scaled keyframes at chosen timestamps
+        extracted: list[tuple[float, Path]] = []
+        for i, ts in enumerate(timestamps, 1):
+            fp = raw_frames_dir / f"f_{i:04d}.jpg"
+            cmd = [
                 "ffmpeg", "-y", "-loglevel", "error",
-                "-i", str(batch_dir / "t_%02d.jpg"),
-                "-vf", f"tile={cols}x{actual_rows}:padding=6:margin=6:color=black",
+                "-ss", f"{ts:.2f}", "-i", str(src_video),
+                "-frames:v", "1",
+                "-vf", f"scale={frame_scale}:flags=lanczos",
                 "-q:v", "3",
-                str(sheet_path),
-            ],
-            check=True,
-        )
-        sheets.append({
-            "sheet": sheet_num,
-            "path": str(sheet_path),
-            "bytes": sheet_path.stat().st_size,
-            "grid": f"{cols}x{actual_rows}",
-            "time_range": f"{tiles_meta[0]['ts']} - {tiles_meta[-1]['ts']}",
-            "tiles": tiles_meta,
-        })
+                str(fp),
+            ]
+            subprocess.run(cmd, check=True)
+            if fp.exists() and fp.stat().st_size > 0:
+                extracted.append((ts, fp))
 
-    # Clean up intermediate untiled frames right away
-    shutil.rmtree(raw_frames_dir, ignore_errors=True)
+        cols = max(1, int(args.cols))
+        rows = max(1, int(args.rows))
+        per_sheet = cols * rows
+        sheets: list[dict[str, Any]] = []
+
+        for s_idx in range(0, len(extracted), per_sheet):
+            group = extracted[s_idx : s_idx + per_sheet]
+            sheet_num = (s_idx // per_sheet) + 1
+            sheet_path = work_dir / f"{item_id}_sheet{sheet_num:02d}.jpg"
+            # Rename/copy contiguous sequence for ffmpeg tile filter
+            batch_dir = raw_frames_dir / f"b_{sheet_num:02d}"
+            batch_dir.mkdir(exist_ok=True)
+            tiles_meta: list[dict[str, Any]] = []
+            for k, (ts, fp) in enumerate(group, 1):
+                shutil.copy2(fp, batch_dir / f"t_{k:02d}.jpg")
+                r_pos, c_pos = divmod(k - 1, cols)
+                tiles_meta.append({
+                    "index": k,
+                    "row": r_pos + 1,
+                    "col": c_pos + 1,
+                    "sec": ts,
+                    "ts": fmt_ts(ts),
+                })
+
+            actual_rows = math.ceil(len(group) / cols)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-i", str(batch_dir / "t_%02d.jpg"),
+                    "-vf", f"tile={cols}x{actual_rows}:padding=6:margin=6:color=black",
+                    "-q:v", "3",
+                    str(sheet_path),
+                ],
+                check=True,
+            )
+            sheets.append({
+                "sheet": sheet_num,
+                "path": str(sheet_path),
+                "bytes": sheet_path.stat().st_size,
+                "grid": f"{cols}x{actual_rows}",
+                "time_range": f"{tiles_meta[0]['ts']} - {tiles_meta[-1]['ts']}",
+                "tiles": tiles_meta,
+            })
 
     audio_chunks: list[dict[str, Any]] = []
     audio_src = src_audio or (src_video if vmeta["has_audio"] else None)
@@ -593,14 +605,15 @@ def cmd_frames(args: argparse.Namespace) -> int:
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
     _, allowed_roots = resolve_temp_roots()
-    target = Path(args.work_dir).expanduser().resolve()
-    if not is_safe_temp_target(target):
+    target = Path(args.work_dir).expanduser()
+    if not args.work_dir.strip() or target.is_symlink() or not is_safe_temp_target(target):
         print(
             f"REFUSED: cleanup only deletes subdirectories strictly inside {[str(r) for r in allowed_roots]}. "
             f"Refused: {target}",
             file=sys.stderr,
         )
         return 3
+    target = target.resolve()
     existed = target.exists()
     if existed:
         if target.is_dir():
@@ -654,7 +667,7 @@ def add_common_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--video", help="Split video stream file (e.g. raw_v.m4s)")
     p.add_argument("--audio", help="Optional split audio stream file (e.g. raw_a.m4s)")
     p.add_argument("--id", help="Short safe identifier for output files and default work_dir")
-    p.add_argument("--work-dir", help="Output temp dir (default: <temp_root>/<id>)")
+    p.add_argument("--work-dir", help="New, unused directory inside the temp root (default: <temp_root>/<id>-<random>)")
     p.add_argument("--profile", choices=list(PROFILES.keys()), default="tutorial-ui")
     p.add_argument("--scale", help="Override ffmpeg scale filter (e.g. 1280:-2 or 960:-2)")
     p.add_argument("--clip-start", type=float, default=0.0, help="Optional start offset in seconds")
