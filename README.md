@@ -55,6 +55,12 @@ By default, temporary transcoded chunks and contact sheets are written to:
 1. `$VIDEO_WATCH_TMP_ROOT` (if set), else
 2. `<OS temp dir>/video_watch_tmp`
 
+Each `prep` or `frames` run creates a unique directory under the temp root.
+Pass the exact `work_dir` from the JSON result to `cleanup` using the same
+`VIDEO_WATCH_TMP_ROOT` setting. To specify `--work-dir`, choose a new path
+strictly inside that root. Existing directories (even empty ones) and paths
+outside the root are refused with exit code 3.
+
 ## Quick CLI Test
 
 ```bash

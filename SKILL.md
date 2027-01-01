@@ -94,6 +94,12 @@ python3 scripts/prep_video_watch.py frames \
   --subtitle "/path/to/optional.srt"
 ```
 
+Each `prep` or `frames` run creates a unique directory under the temp root.
+Pass the exact `work_dir` from the JSON result to `cleanup` using the same
+`VIDEO_WATCH_TMP_ROOT` setting. To specify `--work-dir`, choose a new path
+strictly inside that root. Existing directories (even empty ones) and paths
+outside the root are refused with exit code 3.
+
 For temporary split streams inside the temp root, pass `--video raw_v.m4s
 --audio raw_a.m4s --destroy-source`.
 
